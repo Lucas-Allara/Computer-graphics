@@ -1,0 +1,143 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Whitted ray tracing (1980) with the distribution effects of Cook et al. (1984), as
+// cg::trace_whitted computes it. The local color is the ambient term plus, for every light that a
+// shadow ray reaches, the shading model of the material. A mirror takes (1 - km - kt) of the local
+// color and km of the reflected ray, and a transparent material kt of the reflected and refracted
+// rays mixed by the Fresnel factor of Schlick, or the reflected ray alone under total internal
+// reflection. A ray that arrives from inside a transparent object is attenuated by Beer's law. Each
+// sample jitters the point of the pixel, and takes a random point of the area of the lights, of the
+// lens, of the square of glossy reflections and of the shutter interval, and one point of the
+// surfaces that emit, which act as area lights; the frames add their samples until the image
+// converges.
+#include "trace_common.glsl"
+
+const int SHADED = 0, COST = 1;
+
+float schlick(float cosine, float n1, float n2) {
+  float r0 = (n1 - n2) / (n1 + n2);
+  r0 *= r0;
+  return r0 + (1 - r0) * pow(1 - cosine, 5);
+}
+
+vec3 local_color(Material m, Surface s, vec3 kd, vec3 v, float time) {
+  vec3 D, S;
+  if (m.kinds.x == GOOCH) {
+    vec3 l = vec3(0, 1, 0);
+    float distance;
+    if (frame.modes.w > 0) sample_light(frame.lights[0], s.p, l, distance);
+    cool_to_warm(s.n, l, D, S);
+    return kd * D + S + m.emission.rgb;
+  }
+  D = frame.ambient.rgb, S = vec3(0);
+  float eps = frame.ambient.w;
+  for (int i = 0; i < frame.modes.w; ++i) {
+    vec3 l;
+    float distance;
+    sample_light(frame.lights[i], s.p, l, distance);
+    if (dot(s.n, l) <= 0 || dot(s.ng, l) <= 0) continue;
+    float lit = (frame.modes.y & 1) != 0 && occluded(s.p + s.ng * eps, l, time, distance) ? 0 : 1;
+    add_light(m, frame.lights[i].color.rgb, l, lit, s.n, v, D, S);
+  }
+  // An emitter reflects f Le cos / pdf, and add_light takes pi f times the light.
+  vec3 l, le;
+  if (sample_emitter(s.p + s.ng * eps, time, (frame.modes.y & 1) != 0, l, le) && dot(s.n, l) > 0 && dot(s.ng, l) > 0)
+    add_light(m, le / PI, l, 1, s.n, v, D, S);
+  return kd * D + S + m.emission.rgb;
+}
+
+struct Ray {
+  vec3 origin, direction;
+  vec3 weight;     // share of the color of the sample that this ray carries
+  float distance;  // travelled before it, for the width of its cone
+  int depth;
+};
+
+// The tree of rays of one sample, walked depth first with a stack instead of recursion; each ray
+// adds its weight times the local color of what it hits.
+vec3 trace(vec3 origin, vec3 direction, float time) {
+  const int SIZE = 12;
+  Ray stack[SIZE];
+  int top = 0;
+  stack[top++] = Ray(origin, direction, vec3(1), 0, 0);
+  vec3 color = vec3(0);
+  float eps = frame.ambient.w, spread = frame.lens.z;
+  int tests = 0;
+  while (top > 0) {
+    Ray ray = stack[--top];
+    Hit h;
+    h.t = INF;
+    if (!intersect(ray.origin, ray.direction, time, false, h, tests)) {
+      color += ray.weight * sky(ray.direction, spread);
+      continue;
+    }
+    Surface s = surface(h, ray.origin, ray.direction);
+    Material m = materials[s.material];
+    vec3 weight = ray.weight;
+    if (!s.front && m.optics.x > 0) weight *= pow(max(m.attenuation.rgb, vec3(1e-6)), vec3(h.t));
+    float width = spread * (ray.distance + h.t);
+    vec3 kd = albedo(m, s.object, s.st, level(s, width, textureSize(checker_map, 0).x));
+    if (m.params.y > 0) s.n = bump(s, m.params.y, level(s, width, textureSize(normal_map, 0).x));
+    vec3 local = local_color(m, s, kd, -ray.direction, time);
+    float km = (frame.modes.y & 2) != 0 ? m.params.z : 0, kt = (frame.modes.y & 4) != 0 ? m.optics.x : 0;
+    if (ray.depth >= frame.modes.x || (km == 0 && kt == 0)) {
+      color += weight * local;
+      continue;
+    }
+    color += weight * local * (1 - km - kt);
+    float distance = ray.distance + h.t;
+    // One reflected ray serves the mirror and the reflected part of the transparent material.
+    float kr = km;
+    if (kt > 0) {
+      float n1 = s.front ? 1 : m.optics.y, n2 = s.front ? m.optics.y : 1;
+      vec3 t = refract(ray.direction, s.n, n1 / n2);
+      if (t == vec3(0)) {
+        kr += kt;
+      } else {
+        float fr = schlick(n1 > n2 ? -dot(t, s.n) : -dot(ray.direction, s.n), n1, n2);
+        kr += kt * fr;
+        vec3 w = weight * kt * (1 - fr);
+        if (max(w.r, max(w.g, w.b)) > 1e-3 && top < SIZE)
+          stack[top++] = Ray(s.p - s.ng * eps, t, w, distance, ray.depth + 1);
+      }
+    }
+    vec3 r = reflect(ray.direction, s.n);
+    float gloss = m.params.w;
+    if (gloss > 0) {
+      vec3 a, b;
+      basis(r, a, b);
+      vec2 g = rand2() - 0.5;
+      r = normalize(r + a * (gloss * g.x) + b * (gloss * g.y));
+    }
+    vec3 w = weight * kr;
+    if (kr > 0 && dot(r, s.ng) > 0 && max(w.r, max(w.g, w.b)) > 1e-3 && top < SIZE)
+      stack[top++] = Ray(s.p + s.ng * eps, r, w, distance, ray.depth + 1);
+  }
+  return color;
+}
+
+// Boxes and triangles tested by the primary ray, from blue for none to red for the scale.
+vec3 cost(vec3 origin, vec3 direction) {
+  Hit h;
+  h.t = INF;
+  int tests = 0;
+  intersect(origin, direction, 0, false, h, tests);
+  return raw(ramp(float(tests) / frame.lens.w));
+}
+
+void main() {
+  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 size = imageSize(radiance);
+  if (any(greaterThanEqual(q, size))) return;
+  vec3 sum = vec3(0);
+  int count = frame.counts.z;
+  for (int k = 0; k < count; ++k) {
+    seed(q, frame.counts.y + k);
+    vec3 origin, direction;
+    camera_ray(vec2(q) + rand2(), vec2(size), rand2(), origin, direction);
+    float time = rand();
+    vec3 c = frame.modes.z == COST ? cost(origin, direction) : trace(origin, direction, time);
+    if (!any(isnan(c)) && !any(isinf(c))) sum += c;
+  }
+  accumulate(q, sum, count);
+}

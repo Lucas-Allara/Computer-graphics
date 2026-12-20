@@ -1,0 +1,5 @@
+Spot, by Keenan Crane, from Keenan's 3D Model Repository
+https://www.cs.cmu.edu/~kmcrane/Projects/ModelRepository/
+
+Released under the CC0 1.0 Universal public domain dedication.
+https://creativecommons.org/publicdomain/zero/1.0/

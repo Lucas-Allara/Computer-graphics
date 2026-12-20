@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite it as below."
+title: "Computer graphics in C++"
+authors:
+  - family-names: Allara
+    given-names: Lucas
+    affiliation: "Universidad Torcuato Di Tella"
+date-released: 2026-12-19
+license: MIT
+repository-code: "https://github.com/Lucas-Allara/Computer-graphics"
+abstract: >-
+  A rendering engine in C++ and Vulkan on the topics of the Computer Graphics course at Universidad
+  Torcuato Di Tella, with a rasterizer, a Whitted ray tracer with distribution effects and a path
+  tracer on the GPU, built on a C++17 library of graphics algorithms that has its own ray tracer
+  and path tracer on the CPU.
+keywords:
+  - computer graphics
+  - rendering engine
+  - Vulkan
+  - rasterization
+  - ray tracing
+  - path tracing
+  - curves and surfaces
+  - meshes
+  - implicit surfaces
+references:
+  - type: book
+    title: "Fundamentals of Computer Graphics"
+    edition: "4th"
+    authors:
+      - family-names: Marschner
+        given-names: Steve
+      - family-names: Shirley
+        given-names: Peter
+    publisher:
+      name: "CRC Press"
+    year: 2016

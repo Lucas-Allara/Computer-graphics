@@ -1,0 +1,10 @@
+build/
+compile_commands.json
+.cache/
+# local renders of the engine
+out/
+
+# the environment of the figure script
+.venv/
+__pycache__/
+*.pyc

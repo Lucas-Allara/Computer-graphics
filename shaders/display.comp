@@ -1,0 +1,21 @@
+#version 460
+// From the linear radiance of the renderers to the 8-bit image that the window shows: exposure,
+// an optional tone curve 1 - exp(-L) that takes [0, inf) to [0, 1), and the gamma of the display.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D radiance;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D display;
+layout(push_constant) uniform Push {
+  float exposure;
+  float gamma;
+  int curve;  // 0 clamps, 1 is 1 - exp(-L)
+} push;
+
+void main() {
+  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(q, imageSize(display)))) return;
+  vec3 c = max(imageLoad(radiance, q).rgb, vec3(0)) * push.exposure;
+  if (push.curve == 1) c = 1 - exp(-c);
+  c = pow(clamp(c, 0, 1), vec3(1 / push.gamma));
+  imageStore(display, q, vec4(c, 1));
+}

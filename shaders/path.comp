@@ -1,0 +1,237 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Path tracing, as cg::trace_path computes it. The light leaving a point is the integral over the
+// hemisphere of the incoming light times the BRDF times the cosine, and every sample estimates it
+// with one direction per bounce, weighting the path by f cos / pdf. A path ends when it hits a
+// surface that emits, which adds its radiance, when it leaves the scene, which adds the sky, or
+// after the last bounce. Mirrors and glass reflect or refract specularly, chosen with probabilities
+// km and kt that cancel the same factors of the BRDF, and glass attenuates by Beer's law the paths
+// that cross it.
+//
+// The point and directional lights are deltas that no path can hit, so every bounce off a surface
+// that is not specular adds their light through a shadow ray, with the irradiance pi I cos that
+// gives kd I cos for Lambert, as in the raster. With light sampling the emitters are joined the
+// same way, and a path that hits one after such a bounce no longer adds its radiance, so that it
+// is not counted twice.
+#include "trace_common.glsl"
+
+const int UNIFORM = 0, COSINE = 1;
+const int LAMBERT_BRDF = 0, COUPLED = 1, ASHIKHMIN_SHIRLEY = 2;
+
+float pow5(float x) { return x * x * x * x * x; }
+float schlick(float c, float r0) { return r0 + (1 - r0) * pow5(1 - c); }
+vec3 schlick(float c, vec3 r0) { return r0 + (1 - r0) * pow5(1 - c); }
+float schlick(float c, float n1, float n2) {
+  float r0 = (n1 - n2) / (n1 + n2);
+  return schlick(c, r0 * r0);
+}
+
+// cg::sample_hemisphere: the height over the hemisphere is u.x for uniform sampling and sqrt(u.x)
+// for cosine sampling, and the angle around n is 2 pi u.y.
+vec3 hemisphere(vec3 n, vec2 u, int sampling) {
+  float z = sampling == UNIFORM ? u.x : sqrt(u.x), r = sqrt(max(0, 1 - z * z)), phi = 2 * PI * u.y;
+  vec3 t, b;
+  basis(n, t, b);
+  return t * (r * cos(phi)) + b * (r * sin(phi)) + n * z;
+}
+float hemisphere_pdf(vec3 n, vec3 d, int sampling) {
+  float c = dot(n, d);
+  if (c <= 0) return 0;
+  return sampling == UNIFORM ? 1 / (2 * PI) : c / PI;
+}
+
+// The matte term of cg::CoupledBrdf, k Rm [1 - Rf(theta)] [1 - Rf(theta')] with k = 21 / (20 pi
+// (1 - R0)).
+vec3 matte(vec3 rm, float r0, float ci, float co) {
+  if (ci <= 0 || co <= 0) return vec3(0);
+  return rm * (21 / (20 * PI * (1 - r0)) * (1 - schlick(ci, r0)) * (1 - schlick(co, r0)));
+}
+
+// cg::AshikhminShirley in the frame (u, v, n) of the surface.
+float lobe(vec3 h, vec3 n, vec3 u, vec3 v, vec2 e) {
+  float nh = dot(n, h), hu = dot(h, u), hv = dot(h, v), s2 = 1 - nh * nh;
+  if (nh <= 0) return 0;
+  if (s2 < 1e-7) return 1;
+  return pow(nh, (e.x * hu * hu + e.y * hv * hv) / s2);
+}
+vec3 ashikhmin_shirley(vec3 rd, vec3 rs, vec2 e, vec3 k1, vec3 k2, vec3 n, vec3 u, vec3 v) {
+  float c1 = dot(n, k1), c2 = dot(n, k2);
+  if (c1 <= 0 || c2 <= 0) return vec3(0);
+  vec3 h = normalize(k1 + k2);
+  float kh = dot(k1, h);
+  vec3 specular = schlick(kh, rs) * (sqrt((e.x + 1) * (e.y + 1)) / (8 * PI) * lobe(h, n, u, v, e) / (kh * max(c1, c2)));
+  vec3 diffuse = rd * (1 - rs) * (28 / (23 * PI) * (1 - pow5(1 - c1 / 2)) * (1 - pow5(1 - c2 / 2)));
+  return specular + diffuse;
+}
+// The half vector with the density of the lobe, by eqs. 24.13 and 24.14 of FCG in the first
+// quadrant, mirrored into the other three.
+vec3 sample_half(vec2 xi, vec3 n, vec3 u, vec3 v, vec2 e) {
+  int q = min(3, int(4 * xi.x));
+  float t = 4 * xi.x - float(q);
+  float phi = atan(sqrt((e.x + 1) / (e.y + 1)) * tan(PI * t / 2));
+  if (q == 1) phi = PI - phi;
+  if (q == 2) phi = PI + phi;
+  if (q == 3) phi = 2 * PI - phi;
+  float c = cos(phi), s = sin(phi);
+  float cos_theta = pow(1 - xi.y, 1 / (e.x * c * c + e.y * s * s + 1));
+  float sin_theta = sqrt(max(0, 1 - cos_theta * cos_theta));
+  return u * (sin_theta * c) + v * (sin_theta * s) + n * cos_theta;
+}
+// Density of the direction reflected about a half vector of the lobe, ph(h) / (4 k1.h).
+float specular_pdf(vec3 k1, vec3 k2, vec3 n, vec3 u, vec3 v, vec2 e) {
+  vec3 h = normalize(k1 + k2);
+  float kh = dot(k1, h);
+  if (kh <= 0) return 0;
+  return sqrt((e.x + 1) * (e.y + 1)) / (2 * PI) * lobe(h, n, u, v, e) / (4 * kh);
+}
+
+// The tangent of Ashikhmin-Shirley runs around the y axis, or around x where n is along y.
+vec3 brush_tangent(vec3 n) {
+  vec3 t = cross(vec3(0, 1, 0), n);
+  if (dot(t, t) < 1e-8) t = cross(vec3(1, 0, 0), n);
+  return normalize(t);
+}
+
+// Pi times the part of the BRDF that is not specular, for light from l seen from wo. The coupled
+// model divides by the probability 1 - Rf of its matte branch.
+vec3 brdf_pi(Material m, vec3 kd, vec3 l, vec3 wo, vec3 n, float rf) {
+  int kind = int(m.optics.w);
+  if (kind == COUPLED) return matte(kd, m.optics.z, dot(n, l), dot(n, wo)) * (PI / (1 - rf));
+  if (kind == ASHIKHMIN_SHIRLEY) {
+    vec3 u = brush_tangent(n);
+    return ashikhmin_shirley(kd, m.rs.rgb, m.lobe.xy, l, wo, n, u, cross(n, u)) * PI;
+  }
+  return kd;
+}
+
+// The light that reaches the point straight from the lights, and from the emitters with light
+// sampling, times the BRDF.
+vec3 direct(Material m, vec3 kd, Surface s, vec3 wo, float time, float rf) {
+  vec3 sum = vec3(0);
+  float eps = frame.ambient.w;
+  for (int i = 0; i < frame.modes.w; ++i) {
+    vec3 l;
+    float distance;
+    sample_light(frame.lights[i], s.p, l, distance);
+    float c = dot(s.n, l);
+    if (c <= 0 || dot(s.ng, l) <= 0 || occluded(s.p + s.ng * eps, l, time, distance)) continue;
+    sum += brdf_pi(m, kd, l, wo, s.n, rf) * frame.lights[i].color.rgb * c;
+  }
+  vec3 l, le;
+  if (frame.path.z == 1 && sample_emitter(s.p + s.ng * eps, time, true, l, le)) {
+    float c = dot(s.n, l);
+    if (c > 0 && dot(s.ng, l) > 0) sum += brdf_pi(m, kd, l, wo, s.n, rf) * le * (c / PI);
+  }
+  return sum;
+}
+
+vec3 path(vec3 origin, vec3 direction, float time) {
+  vec3 weight = vec3(1), radiance = vec3(0);
+  bool count_emission = true;
+  float eps = frame.ambient.w, spread = frame.lens.z, travelled = 0;
+  bool light_sampling = frame.path.z == 1;
+  int sampling = frame.path.y == 1 ? COSINE : UNIFORM;
+  int tests = 0;
+  for (int bounce = 0;; ++bounce) {
+    Hit h;
+    h.t = INF;
+    if (!intersect(origin, direction, time, false, h, tests)) {
+      radiance += weight * sky(direction, spread);
+      break;
+    }
+    Surface s = surface(h, origin, direction);
+    Material m = materials[s.material];
+    if (!s.front && m.optics.x > 0) weight *= pow(max(m.attenuation.rgb, vec3(1e-6)), vec3(h.t));
+    vec3 e = m.emission.rgb;
+    if (max(e.r, max(e.g, e.b)) > 0) {
+      // Emitters are one-sided and end the path.
+      if (count_emission && s.front) radiance += weight * e * pattern(m.emission.w, -dot(s.ng, direction));
+      break;
+    }
+    if (bounce >= frame.path.x) break;
+    travelled += h.t;
+    float width = spread * travelled;
+    vec3 kd = albedo(m, s.object, s.st, level(s, width, textureSize(checker_map, 0).x));
+    if (m.params.y > 0) s.n = bump(s, m.params.y, level(s, width, textureSize(normal_map, 0).x));
+    vec3 n = s.n, wo = -direction, next = vec3(0);
+    float choice = rand(), km = m.params.z, kt = m.optics.x;
+    bool specular = true;
+    if (choice < km) {
+      next = reflect(direction, n);
+      float gloss = m.params.w;
+      if (gloss > 0) {
+        vec3 a, b;
+        basis(next, a, b);
+        vec2 g = rand2() - 0.5;
+        next = normalize(next + a * (gloss * g.x) + b * (gloss * g.y));
+      }
+    } else if (choice < km + kt) {
+      float n1 = s.front ? 1 : m.optics.y, n2 = s.front ? m.optics.y : 1;
+      vec3 t = refract(direction, n, n1 / n2);
+      bool can_refract = t != vec3(0);
+      float c = n1 > n2 && can_refract ? -dot(t, n) : -dot(direction, n);
+      if (!can_refract || rand() < schlick(c, n1, n2)) {
+        next = reflect(direction, n);
+      } else {
+        origin = s.p - s.ng * eps, direction = t;
+        count_emission = true;
+        continue;
+      }
+    } else {
+      int kind = int(m.optics.w);
+      float rf = kind == COUPLED ? schlick(dot(n, wo), m.optics.z) : 0;
+      if (kind == COUPLED && rand() < rf) {
+        next = reflect(direction, n);  // the polish of the coupled model, a mirror with probability Rf
+      } else {
+        specular = false;
+        radiance += weight * direct(m, kd, s, wo, time, rf);
+        if (kind == ASHIKHMIN_SHIRLEY) {
+          // The half vector of the lobe or a cosine direction with probability 1/2 each, only the
+          // lobe without a diffuse color, divided by the mixture of both densities.
+          vec3 u = brush_tangent(n), v = cross(n, u);
+          float p_lobe = max(kd.r, max(kd.g, kd.b)) <= 0 ? 1 : 0.5;
+          vec2 xi = rand2();
+          if (rand() < p_lobe) {
+            vec3 hv = sample_half(xi, n, u, v, m.lobe.xy);
+            next = hv * (2 * dot(wo, hv)) - wo;
+          } else {
+            next = hemisphere(n, xi, COSINE);
+          }
+          float c = dot(n, next);
+          if (c <= 0) break;
+          float pdf = p_lobe * specular_pdf(wo, next, n, u, v, m.lobe.xy) + (1 - p_lobe) * c / PI;
+          weight *= ashikhmin_shirley(kd, m.rs.rgb, m.lobe.xy, next, wo, n, u, v) * (c / pdf);
+        } else if (kind == COUPLED) {
+          // The matte branch, with cosine density and the probability 1 - Rf.
+          next = hemisphere(n, rand2(), COSINE);
+          weight *= matte(kd, m.optics.z, dot(n, next), dot(n, wo)) * (PI / (1 - rf));
+        } else {
+          next = hemisphere(n, rand2(), sampling);
+          float pdf = hemisphere_pdf(n, next, sampling);
+          if (pdf <= 0) break;
+          weight *= kd * (dot(n, next) / (PI * pdf));
+        }
+      }
+    }
+    if (dot(next, s.ng) <= 0) break;
+    origin = s.p + s.ng * eps, direction = next;
+    count_emission = specular || !light_sampling;
+  }
+  return radiance;
+}
+
+void main() {
+  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 size = imageSize(radiance);
+  if (any(greaterThanEqual(q, size))) return;
+  vec3 sum = vec3(0);
+  int count = frame.counts.z;
+  for (int k = 0; k < count; ++k) {
+    seed(q, frame.counts.y + k);
+    vec3 origin, direction;
+    camera_ray(vec2(q) + rand2(), vec2(size), rand2(), origin, direction);
+    vec3 c = path(origin, direction, rand());
+    if (!any(isnan(c)) && !any(isinf(c))) sum += c;
+  }
+  accumulate(q, sum, count);
+}
